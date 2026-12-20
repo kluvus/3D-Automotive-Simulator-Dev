@@ -1,1 +1,487 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#07090d">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>APEX ULTIMATE GARAGE — Фотореалистичный 3D-Автосимулятор</title>
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;800;900&family=Rajdhani:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="canvas-container">
+    <canvas id="garage-canvas"></canvas>
+  </div>
 
+  <div id="raycast-tooltip" class="raycast-tooltip hidden"></div>
+
+  <div id="loading-screen" class="loading-screen">
+    <div class="loading-panel">
+      <div class="loading-emblem">
+        <span class="emblem-ring"></span>
+        <span class="emblem-core">APEX</span>
+      </div>
+      <h1 class="loading-title">APEX ULTIMATE GARAGE</h1>
+      <p class="loading-subtitle">PHOTOREALISTIC 3D AUTOMOTIVE STUDIO &amp; COCKPIT SIMULATOR</p>
+      <div class="loading-bar-track">
+        <div id="loading-bar-fill" class="loading-bar-fill"></div>
+      </div>
+      <div class="loading-meta">
+        <span id="loading-status">Инициализация PBR-движка и студийного света...</span>
+        <span id="loading-percent">0%</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="rotate-overlay" class="rotate-overlay hidden">
+    <div class="rotate-card">
+      <div class="rotate-phone-icon">
+        <svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.5">
+          <rect x="18" y="8" width="28" height="48" rx="4"/>
+          <line x1="28" y1="49" x2="36" y2="49"/>
+          <path d="M10 26 C6 34 8 44 16 50" stroke-linecap="round"/>
+          <path d="M54 38 C58 30 56 20 48 14" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <h2>ПОВЕРНИТЕ СМАРТФОН ГОРИЗОНТАЛЬНО</h2>
+      <p>Для полного погружения в кокпит, работы приборной панели и доступа ко всем 300 автомобилям рекомендуется альбомная ориентация.</p>
+      <div class="rotate-actions">
+        <button id="btn-rotate-fullscreen" type="button" class="btn-primary">На весь экран (Landscape)</button>
+        <button id="btn-rotate-dismiss" type="button" class="btn-ghost">Продолжить как есть</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="error-overlay" class="error-overlay hidden">
+    <div class="error-card">
+      <div class="error-header">
+        <span class="error-badge">SYSTEM DIAGNOSTIC</span>
+        <h3>Обнаружена ошибка выполнения</h3>
+      </div>
+      <pre id="error-message" class="error-message"></pre>
+      <div class="error-actions">
+        <button id="btn-error-reload" type="button" class="btn-primary">Перезагрузить симулятор</button>
+        <button id="btn-error-close" type="button" class="btn-ghost">Скрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="audio-unlock-banner" class="audio-unlock-banner">
+    <span class="pulse-dot"></span>
+    <span>Нажмите на любую кнопку или педаль для активации 3D-звука двигателя</span>
+  </div>
+
+  <div id="hud-root" class="hud-root">
+    <header class="top-bar">
+      <div class="brand-cluster">
+        <div class="apex-logo">
+          <span class="apex-mark">A</span>
+          <div class="apex-text">
+            <strong>APEX</strong>
+            <small>ULTIMATE GARAGE</small>
+          </div>
+        </div>
+        <div class="car-identity">
+          <div class="car-title-row">
+            <span id="hud-brand-badge" class="brand-pill">BMW</span>
+            <h2 id="hud-car-name" class="car-model-title">M3 E46</h2>
+            <span id="hud-car-meta" class="car-year-class">2004 • COUPE</span>
+          </div>
+          <div class="specs-strip">
+            <span class="spec-chip"><small>МОЩН.</small><strong id="stat-hp">343 Л.С.</strong></span>
+            <span class="spec-chip"><small>0–100</small><strong id="stat-accel">5.1 С</strong></span>
+            <span class="spec-chip"><small>МАКС.</small><strong id="stat-speed">250 КМ/Ч</strong></span>
+            <span class="spec-chip"><small>ПРИВОД</small><strong id="stat-drive">RWD</strong></span>
+            <span class="spec-chip"><small>МОТОР</small><strong id="stat-engine">I6</strong></span>
+          </div>
+        </div>
+      </div>
+
+      <nav class="camera-bar" aria-label="Камеры">
+        <button id="btn-cam-orbit" type="button" class="cam-btn active" data-cam="orbit">
+          <span>Обзор</span>
+        </button>
+        <button id="btn-enter-car" type="button" class="cam-btn cam-btn-cockpit" data-cam="cockpit">
+          <span id="enter-car-label">Открыть дверь и сесть внутрь</span>
+        </button>
+        <button id="btn-cam-hood" type="button" class="cam-btn" data-cam="hood">
+          <span>Мотор</span>
+        </button>
+        <button id="btn-cam-wheel" type="button" class="cam-btn" data-cam="wheel">
+          <span>Диски</span>
+        </button>
+        <button id="btn-cam-rear" type="button" class="cam-btn" data-cam="rear">
+          <span>Выхлоп</span>
+        </button>
+      </nav>
+
+      <div class="utility-bar">
+        <button id="btn-auto-rotate" type="button" class="util-btn" title="Подиум 360°">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <polyline points="21 3 21 9 15 9"/>
+          </svg>
+          <span>360°</span>
+        </button>
+        <button id="btn-studio-lights" type="button" class="util-btn active" title="Освещение ангара">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+          </svg>
+          <span id="studio-mode-label">Студия</span>
+        </button>
+        <button id="btn-sound-toggle" type="button" class="util-btn active" title="Звук">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+          </svg>
+          <span>Звук</span>
+        </button>
+        <button id="btn-fullscreen" type="button" class="util-btn" title="На весь экран">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="15 3 21 3 21 9"/>
+            <polyline points="9 21 3 21 3 15"/>
+            <line x1="21" y1="3" x2="14" y2="10"/>
+            <line x1="3" y1="21" x2="10" y2="14"/>
+          </svg>
+          <span>На весь экран</span>
+        </button>
+        <button id="btn-open-catalog" type="button" class="catalog-trigger-btn">
+          <span class="catalog-count-tag">300 АВТО</span>
+          <strong>КАТАЛОГ</strong>
+        </button>
+      </div>
+    </header>
+
+    <aside class="left-dock" id="left-dock">
+      <div class="dock-header">
+        <span class="dock-title">ТЮНИНГ &amp; СТУДИЯ</span>
+        <button id="btn-toggle-left-dock" type="button" class="dock-collapse-btn" title="Свернуть панель">◀</button>
+      </div>
+
+      <div class="dock-tabs">
+        <button type="button" class="dock-tab active" data-tab="paint">Покраска</button>
+        <button type="button" class="dock-tab" data-tab="wheels">Диски</button>
+        <button type="button" class="dock-tab" data-tab="aero">Кузов</button>
+        <button type="button" class="dock-tab" data-tab="lights">Оптика</button>
+      </div>
+
+      <div class="dock-body">
+        <section id="tab-paint" class="tab-panel active">
+          <div class="control-block">
+            <div class="block-label">Покрытие автоэмали</div>
+            <div class="seg-grid cols-2" id="paint-finish-group">
+              <button type="button" class="seg-btn active" data-finish="gloss">Глянец Clearcoat</button>
+              <button type="button" class="seg-btn" data-finish="metallic">Металлик</button>
+              <button type="button" class="seg-btn" data-finish="matte">Матовый</button>
+              <button type="button" class="seg-btn" data-finish="chameleon">Хамелеон</button>
+            </div>
+          </div>
+
+          <div class="control-block">
+            <div class="block-label-row">
+              <span class="block-label">Цвет кузова</span>
+              <input id="paint-custom-input" type="color" value="#1e40af" title="Свой цвет">
+            </div>
+            <div id="paint-swatches" class="swatch-grid"></div>
+          </div>
+
+          <div class="control-block">
+            <div class="block-label">Цвет тормозных суппортов</div>
+            <div id="caliper-swatches" class="swatch-grid compact"></div>
+          </div>
+
+          <div class="control-block">
+            <div class="block-label">Перфорированная кожа салона</div>
+            <div id="interior-swatches" class="swatch-grid compact"></div>
+          </div>
+        </section>
+
+        <section id="tab-wheels" class="tab-panel">
+          <div class="control-block">
+            <div class="block-label">Дизайн колёсных дисков</div>
+            <div id="wheel-style-grid" class="seg-grid cols-2"></div>
+          </div>
+
+          <div class="control-block">
+            <div class="block-label">Отделка дисков</div>
+            <div id="rim-finish-group" class="seg-grid cols-3">
+              <button type="button" class="seg-btn active" data-rim="silver">Хром</button>
+              <button type="button" class="seg-btn" data-rim="gunmetal">Графит</button>
+              <button type="button" class="seg-btn" data-rim="black">Чёрный</button>
+              <button type="button" class="seg-btn" data-rim="gold">Золото</button>
+              <button type="button" class="seg-btn" data-rim="bronze">Бронза</button>
+              <button type="button" class="seg-btn" data-rim="carbon">Карбон</button>
+            </div>
+          </div>
+
+          <div class="control-block">
+            <div class="block-label-row">
+              <span class="block-label">Пневмоподвеска</span>
+              <span id="suspension-value" class="value-badge">0 мм</span>
+            </div>
+            <input id="suspension-slider" type="range" min="-55" max="45" step="1" value="0">
+            <div class="seg-grid cols-3 mt-6">
+              <button id="btn-stance-slam" type="button" class="seg-btn">Drop</button>
+              <button id="btn-stance-sport" type="button" class="seg-btn">Sport</button>
+              <button id="btn-stance-stock" type="button" class="seg-btn active">Stock</button>
+            </div>
+          </div>
+
+          <div class="control-block">
+            <div class="block-label-row">
+              <span class="block-label">Радиус дисков</span>
+              <span id="wheel-size-value" class="value-badge">100%</span>
+            </div>
+            <input id="wheel-size-slider" type="range" min="90" max="115" step="1" value="100">
+          </div>
+
+          <div class="control-block">
+            <div class="block-label-row">
+              <span class="block-label">Развал колёс</span>
+              <span id="camber-value" class="value-badge">0.0°</span>
+            </div>
+            <input id="camber-slider" type="range" min="0" max="8" step="0.5" value="0">
+          </div>
+        </section>
+
+        <section id="tab-aero" class="tab-panel">
+          <div class="control-block">
+            <div class="block-label">Аэродинамический спойлер</div>
+            <div id="spoiler-style-grid" class="seg-grid cols-2">
+              <button type="button" class="seg-btn" data-spoiler="none">Без спойлера</button>
+              <button type="button" class="seg-btn" data-spoiler="lip">Карбон Lip</button>
+              <button type="button" class="seg-btn active" data-spoiler="gt">GT Wing</button>
+              <button type="button" class="seg-btn" data-spoiler="ducktail">Ducktail</button>
+            </div>
+          </div>
+
+          <div class="control-block">
+            <div class="block-label">Подвижные элементы кузова</div>
+            <div class="action-grid cols-2">
+              <button id="btn-door-left" type="button" class="toggle-btn">Левая дверь</button>
+              <button id="btn-door-right" type="button" class="toggle-btn">Правая дверь</button>
+              <button id="btn-hood" type="button" class="toggle-btn">Капот / Мотор</button>
+              <button id="btn-windows" type="button" class="toggle-btn">Опустить стёкла</button>
+              <button id="btn-wipers" type="button" class="toggle-btn full-span">Дворники лобового</button>
+            </div>
+          </div>
+        </section>
+
+        <section id="tab-lights" class="tab-panel">
+          <div class="control-block">
+            <div class="block-label">Светотехника и LED-оптика</div>
+            <div class="seg-grid cols-3">
+              <button id="btn-lights-off" type="button" class="seg-btn">ДХО</button>
+              <button id="btn-lights-low" type="button" class="seg-btn active">Ближний</button>
+              <button id="btn-lights-high" type="button" class="seg-btn">Дальний</button>
+            </div>
+          </div>
+
+          <div class="control-block">
+            <div class="block-label">Указатели поворота и сигнал</div>
+            <div class="action-grid cols-3">
+              <button id="btn-signal-left" type="button" class="toggle-btn">◀ Лев.</button>
+              <button id="btn-signal-hazard" type="button" class="toggle-btn hazard-btn">▲ Авар.</button>
+              <button id="btn-signal-right" type="button" class="toggle-btn">Прав. ▶</button>
+            </div>
+          </div>
+
+          <div class="control-block">
+            <div class="action-grid cols-2">
+              <button id="btn-horn" type="button" class="action-btn">Клаксон (Beep)</button>
+              <button id="btn-underglow" type="button" class="toggle-btn">LED Подсветка</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </aside>
+
+    <aside class="right-dock" id="right-dock">
+      <div class="telemetry-panel">
+        <div class="tele-top">
+          <div class="tele-gear-box">
+            <small>КПП</small>
+            <strong id="tele-gear-num">P</strong>
+          </div>
+          <div class="tele-speed-box">
+            <strong id="tele-speed-num">0</strong>
+            <small>КМ/Ч</small>
+          </div>
+          <div class="tele-rpm-box">
+            <strong id="tele-rpm-num">0</strong>
+            <small>RPM</small>
+          </div>
+        </div>
+        <div class="rpm-bar-wrap">
+          <div id="tele-rpm-fill" class="rpm-bar-fill"></div>
+        </div>
+        <div class="tele-sub">
+          <span id="tele-status-badge" class="status-pill off">ДВИГАТЕЛЬ ВЫКЛ</span>
+          <span id="tele-boost-num">BOOST 0.0 BAR</span>
+        </div>
+      </div>
+
+      <div class="cockpit-controls-panel">
+        <div class="ignition-row">
+          <button id="btn-engine-start" type="button" class="engine-start-btn" title="Запуск / Остановка двигателя">
+            <span class="start-ring"></span>
+            <span class="start-inner">
+              <small>ENGINE</small>
+              <strong>START</strong>
+              <small>STOP</small>
+            </span>
+          </button>
+
+          <div class="shifter-box">
+            <div class="block-label">Селектор КПП</div>
+            <div class="shifter-grid">
+              <button id="gear-p" type="button" class="gear-btn active" data-gear="P">P</button>
+              <button id="gear-r" type="button" class="gear-btn" data-gear="R">R</button>
+              <button id="gear-n" type="button" class="gear-btn" data-gear="N">N</button>
+              <button id="gear-d" type="button" class="gear-btn" data-gear="D">D</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="steer-box">
+          <div class="block-label-row">
+            <span class="block-label">Поворот руля и колёс</span>
+            <button id="btn-steer-center" type="button" class="mini-reset-btn">Центр</button>
+          </div>
+          <input id="steer-slider" type="range" min="-35" max="35" step="1" value="0">
+        </div>
+
+        <div class="pedals-deck">
+          <button id="btn-handbrake" type="button" class="handbrake-btn active">
+            <span>(P)</span>
+            <small>РУЧНИК</small>
+          </button>
+          <button id="btn-pedal-brake" type="button" class="pedal-btn brake-pedal">
+            <span class="pedal-plate"></span>
+            <strong>ТОРМОЗ</strong>
+          </button>
+          <button id="btn-pedal-gas" type="button" class="pedal-btn gas-pedal">
+            <span class="pedal-plate"></span>
+            <strong>ГАЗ</strong>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <div id="cockpit-overlay-bar" class="cockpit-overlay-bar hidden">
+      <div class="cockpit-views">
+        <button id="btn-cockpit-driver" type="button" class="cockpit-view-btn active">Кокпит</button>
+        <button id="btn-cockpit-gauges" type="button" class="cockpit-view-btn">Приборы</button>
+        <button id="btn-cockpit-console" type="button" class="cockpit-view-btn">Консоль</button>
+      </div>
+      <div class="cockpit-hint">Нажмите на 3D-руль, кнопку START, КПП, ручник или экран в салоне</div>
+      <button id="btn-exit-car" type="button" class="cockpit-exit-btn">Открыть дверь и выйти</button>
+    </div>
+  </div>
+
+  <div id="catalog-modal" class="catalog-modal hidden" role="dialog" aria-modal="true" aria-label="Каталог автомобилей">
+    <div class="catalog-window">
+      <div class="catalog-header">
+        <div class="catalog-title-group">
+          <span class="catalog-kicker">APEX COLLECTION</span>
+          <h2>КАТАЛОГ 300 АВТОМОБИЛЕЙ</h2>
+        </div>
+
+        <div class="catalog-search-wrap">
+          <input id="catalog-search" type="search" placeholder="Поиск по марке или модели (например, GT-R, 911, Supra, Chiron)..." autocomplete="off">
+        </div>
+
+        <div class="catalog-header-actions">
+          <button id="btn-random-car" type="button" class="btn-secondary">Случайное авто</button>
+          <button id="btn-close-catalog" type="button" class="btn-close-modal" aria-label="Закрыть каталог">✕</button>
+        </div>
+      </div>
+
+      <div class="catalog-toolbar">
+        <div id="catalog-filters" class="filter-chips">
+          <button type="button" class="filter-chip active" data-body="all">Все кузова (300)</button>
+          <button type="button" class="filter-chip" data-body="hypercar">Гиперкары</button>
+          <button type="button" class="filter-chip" data-body="coupe">Купе и Спорт</button>
+          <button type="button" class="filter-chip" data-body="sedan">Седаны</button>
+          <button type="button" class="filter-chip" data-body="suv">Внедорожники</button>
+          <button type="button" class="filter-chip" data-body="wagon">Универсалы</button>
+          <button type="button" class="filter-chip" data-body="hatchback">Хэтчбеки</button>
+        </div>
+        <div id="catalog-counter" class="catalog-counter">Показано: 10 моделей</div>
+      </div>
+
+      <div class="catalog-content">
+        <aside id="catalog-brands" class="catalog-brands"></aside>
+        <main id="catalog-models" class="catalog-models"></main>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      var overlay = document.getElementById('error-overlay');
+      var msgBox = document.getElementById('error-message');
+      var btnReload = document.getElementById('btn-error-reload');
+      var btnClose = document.getElementById('btn-error-close');
+
+      function showVisualError(text) {
+        if (!overlay || !msgBox) return;
+        overlay.classList.remove('hidden');
+        msgBox.textContent = (msgBox.textContent ? msgBox.textContent + '\n\n' : '') + text;
+      }
+
+      window.__showGarageError = showVisualError;
+
+      if (btnReload) {
+        btnReload.addEventListener('click', function () {
+          window.location.reload();
+        });
+      }
+      if (btnClose) {
+        btnClose.addEventListener('click', function () {
+          overlay.classList.add('hidden');
+        });
+      }
+
+      window.onerror = function (message, source, lineno, colno, error) {
+        var details = '[JS Error] ' + message + '\nSource: ' + (source || 'unknown') + ':' + (lineno || 0) + ':' + (colno || 0);
+        if (error && error.stack) {
+          details += '\nStack: ' + error.stack;
+        }
+        showVisualError(details);
+        return false;
+      };
+
+      window.addEventListener('unhandledrejection', function (event) {
+        var reason = event && event.reason;
+        var text = reason && reason.stack ? reason.stack : String(reason);
+        showVisualError('[Unhandled Promise Rejection]\n' + text);
+      });
+
+      if (window.location.protocol === 'file:') {
+        showVisualError(
+          'Внимание: проект открыт через file://.\n' +
+          'Браузеры блокируют ES-модули (import/export) при прямом открытии локальных файлов.\n' +
+          'Запустите проект через локальный HTTP-сервер (например, VS Code Live Server, npx serve или python -m http.server).'
+        );
+      }
+    })();
+  </script>
+  <script type="module" src="main.js"></script>
+</body>
+</html>
