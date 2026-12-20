@@ -429,7 +429,7 @@ const state = {
   underglow: false,
   autoRotate: false,
   studioMode: 'studio',
-  graphicsMode: 'ultra', // 'ultra' | 'balanced'
+  graphicsMode: 'ultra',
   engineOn: false,
   gear: 'P',
   handbrake: true,
@@ -533,13 +533,11 @@ function createContrastStudioEnv(pmremGenerator, mode) {
 
   const mainGain = mode === 'night' ? 1.8 : mode === 'neon' ? 3.2 : 5.4;
 
-  // Overhead longitudinal twin light strips (creates sweeping reflections across hood & roof)
   addLightStrip(1.1, 0.2, 20, [-2.4, 8.2, 0], 0, [mainGain * 1.15, mainGain * 1.2, mainGain * 1.3]);
   addLightStrip(1.1, 0.2, 20, [2.4, 8.2, 0], 0, [mainGain * 1.15, mainGain * 1.2, mainGain * 1.3]);
   addLightStrip(14, 0.2, 0.9, [0, 8.6, 5.2], 0, [mainGain * 0.9, mainGain * 0.95, mainGain]);
   addLightStrip(14, 0.2, 0.9, [0, 8.6, -5.2], 0, [mainGain * 0.9, mainGain * 0.95, mainGain]);
 
-  // Sharp horizontal side light strips (runs long horizon specular lines across curved doors & fenders)
   if (mode === 'neon') {
     addLightStrip(0.2, 0.55, 22, [10.5, 2.1, 0], 0, [0.1, 4.6, 6.2]);
     addLightStrip(0.2, 0.22, 22, [10.5, 1.1, 0], 0, [0.4, 5.5, 6.8]);
@@ -553,11 +551,9 @@ function createContrastStudioEnv(pmremGenerator, mode) {
     addLightStrip(0.2, 0.18, 22, [-10.5, 0.95, 0], 0, [sideGain * 0.75, sideGain * 0.85, sideGain * 1.0]);
   }
 
-  // Front & rear crisp accent light bars
   addLightStrip(16, 0.42, 0.2, [0, 2.4, 11.5], 0, [mainGain * 0.85, mainGain * 0.9, mainGain]);
   addLightStrip(16, 0.42, 0.2, [0, 2.4, -11.5], 0, [mainGain * 0.85, mainGain * 0.85, mainGain * 0.92]);
 
-  // Soft low ambient bounce dome ring so dark paint still reveals contours
   const ring = new THREE.Mesh(
     new THREE.CylinderGeometry(16, 16, 2.6, 36, 1, true),
     new THREE.MeshBasicMaterial({
@@ -586,7 +582,6 @@ function createContactShadowTexture() {
   const ctx = c.getContext('2d');
   ctx.clearRect(0, 0, S, S);
 
-  // Soft outer AO halo
   const outer = ctx.createRadialGradient(S / 2, S / 2, S * 0.14, S / 2, S / 2, S * 0.49);
   outer.addColorStop(0, 'rgba(0, 0, 0, 0.92)');
   outer.addColorStop(0.55, 'rgba(0, 0, 0, 0.62)');
@@ -602,7 +597,6 @@ function createContactShadowTexture() {
   ctx.fill();
   ctx.restore();
 
-  // Four extra tire ground contact shadows
   const tirePoints = [
     [S * 0.25, S * 0.24],
     [S * 0.75, S * 0.24],
@@ -737,7 +731,6 @@ function initThree() {
   controls.maxPolarAngle = Math.PI * 0.49;
   controls.target.set(0, 0.65, 0);
 
-  // Bake high-contrast studio light-strip environment maps once
   const pmrem = new THREE.PMREMGenerator(renderer);
   pmrem.compileEquirectangularShader();
   envMaps = {
@@ -750,7 +743,6 @@ function initThree() {
   scene.environment = envMaps.studio;
   scene.environmentIntensity = 1.15;
 
-  // Half-resolution UnrealBloomPass composer pipeline
   const w = window.innerWidth;
   const h = window.innerHeight;
   const renderTarget = new THREE.WebGLRenderTarget(w, h, {
@@ -785,7 +777,6 @@ function buildGarageHangar() {
   const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
   const pbr = getSharedPBRTextures(maxAniso);
 
-  // Fast glossy wet concrete floor (zero heavy Reflector render passes!)
   const floorGeo = new THREE.CircleGeometry(34, 64);
   floorGeo.rotateX(-Math.PI / 2);
   const floorMat = new THREE.MeshStandardMaterial({
@@ -802,7 +793,6 @@ function buildGarageHangar() {
   floor.receiveShadow = true;
   scene.add(floor);
 
-  // Rotating Turntable Podium
   turntableGroup = new THREE.Group();
   scene.add(turntableGroup);
 
@@ -838,7 +828,6 @@ function buildGarageHangar() {
   ledRing.position.y = 0.022;
   turntableGroup.add(ledRing);
 
-  // Soft Ambient Occlusion Contact Shadow Plane + Local Floor Light Pools
   const contactTex = createContactShadowTexture();
   contactShadowMesh = new THREE.Mesh(
     new THREE.PlaneGeometry(1, 1),
@@ -898,7 +887,6 @@ function buildGarageHangar() {
   floorUnderglowPool.position.set(0, 0.064, 0);
   turntableGroup.add(floorUnderglowPool);
 
-  // Hangar Walls, Pillars & Glowing Overhead Studio Softboxes
   const wallMat = new THREE.MeshStandardMaterial({
     color: 0x0f131c,
     roughness: 0.68,
@@ -931,7 +919,6 @@ function buildGarageHangar() {
     scene.add(strip);
   }
 
-  // Suspended Overhead Studio Softboxes (glowing light strips reflected in floor & body)
   const softboxMat = new THREE.MeshBasicMaterial({
     color: new THREE.Color(1.5, 1.6, 1.75),
     toneMapped: false
@@ -954,7 +941,6 @@ function buildGarageHangar() {
     frame.add(diffuser);
   }
 
-  // Lightweight Studio Lighting Rig (1 shadow-caster + cheap fill lights)
   const hemi = new THREE.HemisphereLight(0xdce8ff, 0x161b26, 0.6);
   scene.add(hemi);
 
@@ -1065,7 +1051,6 @@ function loadCarIntoGarage(carId, resetVisuals = true) {
   activeCar.root.position.y = 0.06;
   turntableGroup.add(activeCar.root);
 
-  // Size floor contact shadow & local floor light pools to exact vehicle footprint
   if (contactShadowMesh) {
     contactShadowMesh.scale.set(carData.width * 1.24, carData.length * 1.12, 1);
   }
@@ -1871,10 +1856,15 @@ function bindUIEvents() {
     }
   });
 
-  document.getElementById('btn-open-catalog').addEventListener('click', () => {
+  const openCatalog = () => {
     renderCatalog();
     document.getElementById('catalog-modal').classList.remove('hidden');
-  });
+  };
+  document.getElementById('btn-open-catalog').addEventListener('click', openCatalog);
+  const carIdentity = document.querySelector('.car-identity');
+  if (carIdentity) {
+    carIdentity.addEventListener('click', openCatalog);
+  }
   document.getElementById('btn-close-catalog').addEventListener('click', () => {
     document.getElementById('catalog-modal').classList.add('hidden');
   });
