@@ -1,7 +1,10 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { BRANDS_META, CARS_CATALOG, getBrandsList, getCarById } from './carsData.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { CARS_CATALOG, getBrandsList, getCarById } from './carsData.js';
 import { getSharedPBRTextures } from './textures.js';
 import { buildCar } from './carBuilder.js';
 
@@ -48,7 +51,6 @@ class SoundEngine {
       this.masterGain.connect(compressor);
       compressor.connect(this.ctx.destination);
 
-      // Shared white-noise buffer for turbo, air suspension, backfire
       const sr = this.ctx.sampleRate;
       this.noiseBuffer = this.ctx.createBuffer(1, sr * 1.5, sr);
       const data = this.noiseBuffer.getChannelData(0);
@@ -141,7 +143,6 @@ class SoundEngine {
     osc3.connect(g3).connect(filter);
     subOsc.connect(gSub).connect(filter);
 
-    // Subtle turbo spool whine
     const turboOsc = this.ctx.createOscillator();
     turboOsc.type = 'sine';
     const turboGain = this.ctx.createGain();
@@ -177,7 +178,7 @@ class SoundEngine {
     const { filter, osc1, osc2, osc3, subOsc, turboOsc, turboGain, engineGain, type, hasTurbo } = this.engineNodes;
 
     if (type === 'ev') {
-      const f = 90 + (speed * 2.4) + norm * 320;
+      const f = 90 + speed * 2.4 + norm * 320;
       osc1.frequency.setTargetAtTime(f, now, 0.03);
       osc2.frequency.setTargetAtTime(f * 2.01, now, 0.03);
       osc3.frequency.setTargetAtTime(f * 3.0, now, 0.03);
@@ -254,7 +255,6 @@ class SoundEngine {
       return;
     }
 
-    // 3 rapid starter crank pulses
     for (let i = 0; i < 3; i++) {
       const t = now + i * 0.14;
       const osc = this.ctx.createOscillator();
@@ -274,7 +274,6 @@ class SoundEngine {
   playBackfire() {
     if (!this.ctx || !this.noiseBuffer || this.muted) return;
     const now = this.ctx.currentTime;
-
     const noise = this.ctx.createBufferSource();
     noise.buffer = this.noiseBuffer;
 
@@ -423,13 +422,14 @@ const state = {
   hoodOpen: false,
   windowsDown: false,
   wipersOn: false,
-  headlights: 1, // 0=DRL, 1=Low, 2=High
+  headlights: 1,
   signalLeft: false,
   signalRight: false,
   hazard: false,
   underglow: false,
   autoRotate: false,
-  studioMode: 'studio', // studio, night, neon
+  studioMode: 'studio',
+  graphicsMode: 'ultra', // 'ultra' | 'balanced'
   engineOn: false,
   gear: 'P',
   handbrake: true,
@@ -440,8 +440,8 @@ const state = {
   speed: 0,
   boostBar: 0,
   flameTimer: 0,
-  cameraMode: 'orbit', // orbit, cockpit, hood, wheel, rear
-  cockpitSubView: 'driver', // driver, gauges, console
+  cameraMode: 'orbit',
+  cockpitSubView: 'driver',
   cockpitLookYaw: 0,
   cockpitLookPitch: 0,
   inTransition: false,
@@ -451,13 +451,19 @@ const state = {
 };
 
 let scene, camera, renderer, controls, turntableGroup;
+let composer = null;
+let bloomPass = null;
 let studioLights = {};
+let envMaps = {};
+let contactShadowMesh = null;
+let floorHeadlightPool = null;
+let floorTaillightPool = null;
+let floorUnderglowPool = null;
 let activeCar = null;
 let lastBlinkPhase = false;
 let wiperPhase = 0;
 let prevRpm = 0;
 
-// Camera smooth lerp state
 const camLerp = {
   active: false,
   targetPos: new THREE.Vector3(),
@@ -465,7 +471,6 @@ const camLerp = {
   onComplete: null
 };
 
-// Animation numeric state for smooth springs
 const animState = {
   doorLeft: 0,
   doorRight: 0,
@@ -502,6 +507,206 @@ function hideLoadingScreen() {
   }
 }
 
+function createContrastStudioEnv(pmremGenerator, mode) {
+  const envScene = new THREE.Scene();
+  envScene.background = new THREE.Color(mode === 'night' ? 0x020306 : mode === 'neon' ? 0x05020f : 0x06080e);
+
+  const shell = new THREE.Mesh(
+    new THREE.SphereGeometry(28, 32, 20),
+    new THREE.MeshBasicMaterial({
+      color: mode === 'night' ? 0x06080f : mode === 'neon' ? 0x080416 : 0x0c1018,
+      side: THREE.BackSide
+    })
+  );
+  envScene.add(shell);
+
+  const addLightStrip = (w, h, d, pos, rotY, colorRGB) => {
+    const mat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(colorRGB[0], colorRGB[1], colorRGB[2]),
+      toneMapped: false
+    });
+    const strip = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    strip.position.set(pos[0], pos[1], pos[2]);
+    strip.rotation.y = rotY;
+    envScene.add(strip);
+  };
+
+  const mainGain = mode === 'night' ? 1.8 : mode === 'neon' ? 3.2 : 5.4;
+
+  // Overhead longitudinal twin light strips (creates sweeping reflections across hood & roof)
+  addLightStrip(1.1, 0.2, 20, [-2.4, 8.2, 0], 0, [mainGain * 1.15, mainGain * 1.2, mainGain * 1.3]);
+  addLightStrip(1.1, 0.2, 20, [2.4, 8.2, 0], 0, [mainGain * 1.15, mainGain * 1.2, mainGain * 1.3]);
+  addLightStrip(14, 0.2, 0.9, [0, 8.6, 5.2], 0, [mainGain * 0.9, mainGain * 0.95, mainGain]);
+  addLightStrip(14, 0.2, 0.9, [0, 8.6, -5.2], 0, [mainGain * 0.9, mainGain * 0.95, mainGain]);
+
+  // Sharp horizontal side light strips (runs long horizon specular lines across curved doors & fenders)
+  if (mode === 'neon') {
+    addLightStrip(0.2, 0.55, 22, [10.5, 2.1, 0], 0, [0.1, 4.6, 6.2]);
+    addLightStrip(0.2, 0.22, 22, [10.5, 1.1, 0], 0, [0.4, 5.5, 6.8]);
+    addLightStrip(0.2, 0.55, 22, [-10.5, 2.1, 0], 0, [6.2, 0.4, 2.1]);
+    addLightStrip(0.2, 0.22, 22, [-10.5, 1.1, 0], 0, [6.8, 0.6, 1.6]);
+  } else {
+    const sideGain = mode === 'night' ? 1.5 : 4.4;
+    addLightStrip(0.2, 0.5, 22, [10.5, 2.0, 0], 0, [sideGain, sideGain * 1.04, sideGain * 1.12]);
+    addLightStrip(0.2, 0.18, 22, [10.5, 0.95, 0], 0, [sideGain * 0.75, sideGain * 0.85, sideGain * 1.0]);
+    addLightStrip(0.2, 0.5, 22, [-10.5, 2.0, 0], 0, [sideGain, sideGain * 1.04, sideGain * 1.12]);
+    addLightStrip(0.2, 0.18, 22, [-10.5, 0.95, 0], 0, [sideGain * 0.75, sideGain * 0.85, sideGain * 1.0]);
+  }
+
+  // Front & rear crisp accent light bars
+  addLightStrip(16, 0.42, 0.2, [0, 2.4, 11.5], 0, [mainGain * 0.85, mainGain * 0.9, mainGain]);
+  addLightStrip(16, 0.42, 0.2, [0, 2.4, -11.5], 0, [mainGain * 0.85, mainGain * 0.85, mainGain * 0.92]);
+
+  // Soft low ambient bounce dome ring so dark paint still reveals contours
+  const ring = new THREE.Mesh(
+    new THREE.CylinderGeometry(16, 16, 2.6, 36, 1, true),
+    new THREE.MeshBasicMaterial({
+      color: mode === 'night' ? 0x101828 : mode === 'neon' ? 0x1a1433 : 0x263144,
+      side: THREE.BackSide
+    })
+  );
+  ring.position.y = 3.2;
+  envScene.add(ring);
+
+  const envRT = pmremGenerator.fromScene(envScene, 0.018);
+  envScene.traverse((obj) => {
+    if (obj.isMesh) {
+      obj.geometry.dispose();
+      obj.material.dispose();
+    }
+  });
+  return envRT.texture;
+}
+
+function createContactShadowTexture() {
+  const S = 512;
+  const c = document.createElement('canvas');
+  c.width = S;
+  c.height = S;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, S, S);
+
+  // Soft outer AO halo
+  const outer = ctx.createRadialGradient(S / 2, S / 2, S * 0.14, S / 2, S / 2, S * 0.49);
+  outer.addColorStop(0, 'rgba(0, 0, 0, 0.92)');
+  outer.addColorStop(0.55, 'rgba(0, 0, 0, 0.62)');
+  outer.addColorStop(0.85, 'rgba(0, 0, 0, 0.16)');
+  outer.addColorStop(1, 'rgba(0, 0, 0, 0.0)');
+
+  ctx.save();
+  ctx.translate(S / 2, S / 2);
+  ctx.scale(0.88, 1.0);
+  ctx.fillStyle = outer;
+  ctx.beginPath();
+  ctx.arc(0, 0, S * 0.49, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // Four extra tire ground contact shadows
+  const tirePoints = [
+    [S * 0.25, S * 0.24],
+    [S * 0.75, S * 0.24],
+    [S * 0.25, S * 0.76],
+    [S * 0.75, S * 0.76]
+  ];
+  for (const [tx, ty] of tirePoints) {
+    const tg = ctx.createRadialGradient(tx, ty, 4, tx, ty, S * 0.12);
+    tg.addColorStop(0, 'rgba(0, 0, 0, 0.95)');
+    tg.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = tg;
+    ctx.beginPath();
+    ctx.arc(tx, ty, S * 0.12, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createFloorGlowTexture(innerRgba, midRgba) {
+  const S = 256;
+  const c = document.createElement('canvas');
+  c.width = S;
+  c.height = S;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(S / 2, S / 2, 4, S / 2, S / 2, S / 2);
+  g.addColorStop(0, innerRgba);
+  g.addColorStop(0.45, midRgba);
+  g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, S, S);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function getEffectivePixelRatio() {
+  const cap = state.graphicsMode === 'ultra' ? 1.5 : 1.15;
+  return Math.min(window.devicePixelRatio || 1, cap);
+}
+
+function injectGraphicsModeButton() {
+  const utilityBar = document.querySelector('.utility-bar');
+  if (!utilityBar || document.getElementById('btn-graphics-mode')) return;
+
+  const btn = document.createElement('button');
+  btn.id = 'btn-graphics-mode';
+  btn.type = 'button';
+  btn.className = 'util-btn active';
+  btn.title = 'Переключить качество графики';
+  btn.innerHTML = `
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+    </svg>
+    <span id="graphics-mode-label">Графика: Ультра</span>
+  `;
+
+  const fullscreenBtn = document.getElementById('btn-fullscreen');
+  if (fullscreenBtn) {
+    utilityBar.insertBefore(btn, fullscreenBtn);
+  } else {
+    utilityBar.appendChild(btn);
+  }
+}
+
+function applyGraphicsMode(mode) {
+  state.graphicsMode = mode;
+  const btn = document.getElementById('btn-graphics-mode');
+  const label = document.getElementById('graphics-mode-label');
+
+  const pr = getEffectivePixelRatio();
+  renderer.setPixelRatio(pr);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+
+  if (composer) {
+    composer.setPixelRatio(pr);
+    composer.setSize(window.innerWidth, window.innerHeight);
+  }
+
+  if (studioLights.keyLight) {
+    const targetShadowSize = mode === 'ultra'
+      ? (window.innerWidth <= 960 ? 1536 : 2048)
+      : 1024;
+    if (studioLights.keyLight.shadow.mapSize.width !== targetShadowSize) {
+      studioLights.keyLight.shadow.mapSize.set(targetShadowSize, targetShadowSize);
+      if (studioLights.keyLight.shadow.map) {
+        studioLights.keyLight.shadow.map.dispose();
+        studioLights.keyLight.shadow.map = null;
+      }
+    }
+  }
+
+  if (bloomPass) {
+    bloomPass.enabled = mode === 'ultra';
+  }
+
+  if (btn) btn.classList.toggle('active', mode === 'ultra');
+  if (label) {
+    label.textContent = mode === 'ultra' ? 'Графика: Ультра' : 'Графика: Плавная (60 FPS)';
+  }
+}
+
 function initThree() {
   const canvas = document.getElementById('garage-canvas');
   renderer = new THREE.WebGLRenderer({
@@ -509,7 +714,7 @@ function initThree() {
     antialias: true,
     powerPreference: 'high-performance'
   });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.15;
@@ -518,10 +723,10 @@ function initThree() {
   renderer.outputColorSpace = THREE.SRGBColorSpace;
 
   scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x090c12);
-  scene.fog = new THREE.FogExp2(0x090c12, 0.022);
+  scene.background = new THREE.Color(0x07090f);
+  scene.fog = new THREE.FogExp2(0x07090f, 0.02);
 
-  camera = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.05, 120);
+  camera = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.05, 110);
   camera.position.set(4.5, 1.85, 4.9);
 
   controls = new OrbitControls(camera, canvas);
@@ -532,14 +737,46 @@ function initThree() {
   controls.maxPolarAngle = Math.PI * 0.49;
   controls.target.set(0, 0.65, 0);
 
-  // Studio IBL environment (PMREMGenerator + RoomEnvironment)
+  // Bake high-contrast studio light-strip environment maps once
   const pmrem = new THREE.PMREMGenerator(renderer);
   pmrem.compileEquirectangularShader();
-  const roomEnv = new RoomEnvironment();
-  scene.environment = pmrem.fromScene(roomEnv, 0.04).texture;
-  scene.environmentIntensity = 0.95;
-  roomEnv.dispose();
+  envMaps = {
+    studio: createContrastStudioEnv(pmrem, 'studio'),
+    night: createContrastStudioEnv(pmrem, 'night'),
+    neon: createContrastStudioEnv(pmrem, 'neon')
+  };
   pmrem.dispose();
+
+  scene.environment = envMaps.studio;
+  scene.environmentIntensity = 1.15;
+
+  // Half-resolution UnrealBloomPass composer pipeline
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const renderTarget = new THREE.WebGLRenderTarget(w, h, {
+    type: THREE.HalfFloatType
+  });
+  composer = new EffectComposer(renderer, renderTarget);
+  composer.setPixelRatio(getEffectivePixelRatio());
+  composer.setSize(w, h);
+
+  const renderPass = new RenderPass(scene, camera);
+  composer.addPass(renderPass);
+
+  bloomPass = new UnrealBloomPass(
+    new THREE.Vector2(Math.max(2, Math.floor(w * 0.5)), Math.max(2, Math.floor(h * 0.5))),
+    0.48,
+    0.42,
+    0.92
+  );
+  const origSetSize = bloomPass.setSize.bind(bloomPass);
+  bloomPass.setSize = (bw, bh) => {
+    origSetSize(Math.max(2, Math.floor(bw * 0.5)), Math.max(2, Math.floor(bh * 0.5)));
+  };
+  composer.addPass(bloomPass);
+
+  const outputPass = new OutputPass();
+  composer.addPass(outputPass);
 
   buildGarageHangar();
 }
@@ -548,18 +785,18 @@ function buildGarageHangar() {
   const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
   const pbr = getSharedPBRTextures(maxAniso);
 
-  // Wet Reflective Concrete Garage Floor
-  const floorGeo = new THREE.CircleGeometry(36, 72);
+  // Fast glossy wet concrete floor (zero heavy Reflector render passes!)
+  const floorGeo = new THREE.CircleGeometry(34, 64);
   floorGeo.rotateX(-Math.PI / 2);
   const floorMat = new THREE.MeshStandardMaterial({
-    color: 0x9aa3b4,
+    color: 0x7b8698,
     map: pbr.concrete.colorMap,
     bumpMap: pbr.concrete.bumpMap,
-    bumpScale: 0.015,
+    bumpScale: 0.012,
     roughnessMap: pbr.concrete.roughnessMap,
-    roughness: 0.85,
-    metalness: 0.14,
-    envMapIntensity: 1.5
+    roughness: 0.12,
+    metalness: 0.8,
+    envMapIntensity: 1.8
   });
   const floor = new THREE.Mesh(floorGeo, floorMat);
   floor.receiveShadow = true;
@@ -569,13 +806,14 @@ function buildGarageHangar() {
   turntableGroup = new THREE.Group();
   scene.add(turntableGroup);
 
-  const podiumGeo = new THREE.CylinderGeometry(3.25, 3.45, 0.06, 72);
+  const podiumGeo = new THREE.CylinderGeometry(3.25, 3.45, 0.06, 64);
   const podiumMat = new THREE.MeshStandardMaterial({
-    color: 0x121620,
+    color: 0x161b26,
     map: pbr.carbon.colorMap,
     roughnessMap: pbr.carbon.roughnessMap,
-    roughness: 0.35,
-    metalness: 0.35
+    roughness: 0.18,
+    metalness: 0.72,
+    envMapIntensity: 1.5
   });
   const podium = new THREE.Mesh(podiumGeo, podiumMat);
   podium.position.y = 0.03;
@@ -583,38 +821,97 @@ function buildGarageHangar() {
   turntableGroup.add(podium);
 
   const trimRing = new THREE.Mesh(
-    new THREE.TorusGeometry(3.26, 0.028, 12, 96),
+    new THREE.TorusGeometry(3.26, 0.026, 10, 72),
     new THREE.MeshStandardMaterial({
       color: 0xd0d8e4,
-      metalness: 0.9,
-      roughness: 0.2
+      metalness: 0.92,
+      roughness: 0.16
     })
   );
   trimRing.rotation.x = Math.PI / 2;
   trimRing.position.y = 0.055;
   turntableGroup.add(trimRing);
 
-  const ledRingMat = new THREE.MeshBasicMaterial({ color: 0x00d2ff });
-  const ledRing = new THREE.Mesh(new THREE.TorusGeometry(3.38, 0.014, 8, 96), ledRingMat);
+  const ledRingMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.0, 1.35, 1.8), toneMapped: false });
+  const ledRing = new THREE.Mesh(new THREE.TorusGeometry(3.38, 0.015, 8, 72), ledRingMat);
   ledRing.rotation.x = Math.PI / 2;
   ledRing.position.y = 0.022;
   turntableGroup.add(ledRing);
 
-  // Hangar Walls, Pillars & Glowing Overhead Softboxes
+  // Soft Ambient Occlusion Contact Shadow Plane + Local Floor Light Pools
+  const contactTex = createContactShadowTexture();
+  contactShadowMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(1, 1),
+    new THREE.MeshBasicMaterial({
+      map: contactTex,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false
+    })
+  );
+  contactShadowMesh.rotation.x = -Math.PI / 2;
+  contactShadowMesh.position.y = 0.064;
+  turntableGroup.add(contactShadowMesh);
+
+  const headPoolTex = createFloorGlowTexture('rgba(220, 244, 255, 0.42)', 'rgba(130, 200, 255, 0.14)');
+  floorHeadlightPool = new THREE.Mesh(
+    new THREE.PlaneGeometry(3.4, 5.2),
+    new THREE.MeshBasicMaterial({
+      map: headPoolTex,
+      transparent: true,
+      opacity: 0.75,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    })
+  );
+  floorHeadlightPool.rotation.x = -Math.PI / 2;
+  floorHeadlightPool.position.set(0, 0.065, 4.2);
+  turntableGroup.add(floorHeadlightPool);
+
+  const tailPoolTex = createFloorGlowTexture('rgba(255, 32, 48, 0.36)', 'rgba(200, 10, 24, 0.12)');
+  floorTaillightPool = new THREE.Mesh(
+    new THREE.PlaneGeometry(2.8, 3.0),
+    new THREE.MeshBasicMaterial({
+      map: tailPoolTex,
+      transparent: true,
+      opacity: 0.65,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    })
+  );
+  floorTaillightPool.rotation.x = -Math.PI / 2;
+  floorTaillightPool.position.set(0, 0.065, -3.2);
+  turntableGroup.add(floorTaillightPool);
+
+  const underPoolTex = createFloorGlowTexture('rgba(0, 210, 255, 0.46)', 'rgba(0, 140, 255, 0.16)');
+  floorUnderglowPool = new THREE.Mesh(
+    new THREE.PlaneGeometry(1, 1),
+    new THREE.MeshBasicMaterial({
+      map: underPoolTex,
+      transparent: true,
+      opacity: 0.0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    })
+  );
+  floorUnderglowPool.rotation.x = -Math.PI / 2;
+  floorUnderglowPool.position.set(0, 0.064, 0);
+  turntableGroup.add(floorUnderglowPool);
+
+  // Hangar Walls, Pillars & Glowing Overhead Studio Softboxes
   const wallMat = new THREE.MeshStandardMaterial({
-    color: 0x10141d,
-    roughness: 0.72,
+    color: 0x0f131c,
+    roughness: 0.68,
     metalness: 0.35
   });
 
   const domeWall = new THREE.Mesh(
-    new THREE.CylinderGeometry(24, 24, 11, 48, 1, true),
-    new THREE.MeshStandardMaterial({ color: 0x0c1018, side: THREE.BackSide, roughness: 0.8, metalness: 0.25 })
+    new THREE.CylinderGeometry(24, 24, 11, 36, 1, true),
+    new THREE.MeshStandardMaterial({ color: 0x0a0d15, side: THREE.BackSide, roughness: 0.85, metalness: 0.2 })
   );
   domeWall.position.y = 5.4;
   scene.add(domeWall);
 
-  // Industrial Steel Pillars around perimeter
   for (let i = 0; i < 12; i++) {
     const a = (i / 12) * Math.PI * 2;
     const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.45, 9.5, 0.65), wallMat);
@@ -624,61 +921,66 @@ function buildGarageHangar() {
 
     const strip = new THREE.Mesh(
       new THREE.BoxGeometry(0.06, 5.2, 0.08),
-      new THREE.MeshBasicMaterial({ color: i % 2 === 0 ? 0x00d2ff : 0xff2a3c })
+      new THREE.MeshBasicMaterial({
+        color: i % 2 === 0 ? new THREE.Color(0.0, 1.35, 1.8) : new THREE.Color(1.8, 0.16, 0.28),
+        toneMapped: false
+      })
     );
     strip.position.set(Math.cos(a) * 16.05, 3.2, Math.sin(a) * 16.05);
     strip.lookAt(0, 3.2, 0);
     scene.add(strip);
   }
 
-  // Suspended Overhead Studio Softboxes
-  const softboxMat = new THREE.MeshBasicMaterial({ color: 0xf4f8ff });
+  // Suspended Overhead Studio Softboxes (glowing light strips reflected in floor & body)
+  const softboxMat = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(1.5, 1.6, 1.75),
+    toneMapped: false
+  });
   const softboxPositions = [
-    { x: -2.4, z: 1.6, rotZ: 0.14 },
-    { x: 2.4, z: 1.6, rotZ: -0.14 },
-    { x: -2.4, z: -1.8, rotZ: 0.14 },
-    { x: 2.4, z: -1.8, rotZ: -0.14 }
+    { x: -2.2, z: 1.7, rotZ: 0.16 },
+    { x: 2.2, z: 1.7, rotZ: -0.16 },
+    { x: -2.2, z: -1.8, rotZ: 0.16 },
+    { x: 2.2, z: -1.8, rotZ: -0.16 }
   ];
-  const softboxMeshes = [];
   for (const sb of softboxPositions) {
-    const frame = new THREE.Mesh(new THREE.BoxGeometry(2.3, 0.12, 3.1), wallMat);
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.12, 3.1), wallMat);
     frame.position.set(sb.x, 4.85, sb.z);
     frame.rotation.z = sb.rotZ;
     scene.add(frame);
 
-    const diffuser = new THREE.Mesh(new THREE.PlaneGeometry(2.1, 2.9), softboxMat);
+    const diffuser = new THREE.Mesh(new THREE.PlaneGeometry(1.9, 2.9), softboxMat);
     diffuser.rotation.x = Math.PI / 2;
     diffuser.position.y = -0.065;
     frame.add(diffuser);
-    softboxMeshes.push(diffuser);
   }
 
-  // Studio Lights
-  const hemi = new THREE.HemisphereLight(0xdce8ff, 0x161b26, 0.65);
+  // Lightweight Studio Lighting Rig (1 shadow-caster + cheap fill lights)
+  const hemi = new THREE.HemisphereLight(0xdce8ff, 0x161b26, 0.6);
   scene.add(hemi);
 
-  const keyLight = new THREE.DirectionalLight(0xffffff, 2.4);
+  const keyLight = new THREE.DirectionalLight(0xffffff, 2.3);
   keyLight.position.set(5.5, 9.2, 6.0);
   keyLight.castShadow = true;
-  keyLight.shadow.mapSize.set(2048, 2048);
+  const shadowSize = window.innerWidth <= 960 ? 1536 : 2048;
+  keyLight.shadow.mapSize.set(shadowSize, shadowSize);
   keyLight.shadow.camera.near = 1;
-  keyLight.shadow.camera.far = 25;
-  keyLight.shadow.camera.left = -4.8;
-  keyLight.shadow.camera.right = 4.8;
-  keyLight.shadow.camera.top = 4.8;
-  keyLight.shadow.camera.bottom = -4.8;
+  keyLight.shadow.camera.far = 24;
+  keyLight.shadow.camera.left = -4.5;
+  keyLight.shadow.camera.right = 4.5;
+  keyLight.shadow.camera.top = 4.5;
+  keyLight.shadow.camera.bottom = -4.5;
   keyLight.shadow.bias = -0.0005;
   scene.add(keyLight);
 
-  const fillLight = new THREE.DirectionalLight(0x9bc4ff, 1.15);
+  const fillLight = new THREE.DirectionalLight(0x9bc4ff, 1.1);
   fillLight.position.set(-6.5, 5.5, -5.0);
   scene.add(fillLight);
 
-  const rimCyan = new THREE.PointLight(0x00d2ff, 14, 18, 1.5);
+  const rimCyan = new THREE.PointLight(0x00d2ff, 12, 18, 1.5);
   rimCyan.position.set(-5.0, 2.2, 4.0);
   scene.add(rimCyan);
 
-  const rimRed = new THREE.PointLight(0xff2a3c, 12, 18, 1.5);
+  const rimRed = new THREE.PointLight(0xff2a3c, 10, 18, 1.5);
   rimRed.position.set(5.0, 2.2, -4.5);
   scene.add(rimRed);
 
@@ -690,43 +992,48 @@ function applyStudioLightingMode(mode) {
   const label = document.getElementById('studio-mode-label');
   const { hemi, keyLight, fillLight, rimCyan, rimRed, softboxMat, ledRingMat } = studioLights;
 
+  if (envMaps[mode]) {
+    scene.environment = envMaps[mode];
+  }
+
   if (mode === 'studio') {
     if (label) label.textContent = 'Студия';
     renderer.toneMappingExposure = 1.15;
-    scene.environmentIntensity = 0.95;
-    hemi.intensity = 0.65;
-    keyLight.intensity = 2.4;
-    fillLight.intensity = 1.15;
-    rimCyan.intensity = 10;
-    rimRed.intensity = 8;
-    softboxMat.color.setHex(0xf4f8ff);
-    ledRingMat.color.setHex(0x00d2ff);
-    scene.background.setHex(0x090c12);
+    scene.environmentIntensity = 1.15;
+    hemi.intensity = 0.6;
+    keyLight.intensity = 2.3;
+    fillLight.intensity = 1.1;
+    rimCyan.intensity = 12;
+    rimRed.intensity = 10;
+    softboxMat.color.setRGB(1.5, 1.6, 1.75);
+    ledRingMat.color.setRGB(0.0, 1.35, 1.8);
+    scene.background.setHex(0x07090f);
   } else if (mode === 'night') {
     if (label) label.textContent = 'Ночь';
-    renderer.toneMappingExposure = 0.95;
-    scene.environmentIntensity = 0.35;
+    renderer.toneMappingExposure = 1.0;
+    scene.environmentIntensity = 0.45;
     hemi.intensity = 0.16;
     keyLight.intensity = 0.55;
     fillLight.intensity = 0.25;
     rimCyan.intensity = 6;
     rimRed.intensity = 5;
-    softboxMat.color.setHex(0x2a3548);
-    ledRingMat.color.setHex(0x1d4ed8);
-    scene.background.setHex(0x04060a);
+    softboxMat.color.setRGB(0.28, 0.35, 0.48);
+    ledRingMat.color.setRGB(0.2, 0.55, 1.6);
+    scene.background.setHex(0x030509);
   } else {
     if (label) label.textContent = 'Неон';
-    renderer.toneMappingExposure = 1.1;
-    scene.environmentIntensity = 0.55;
-    hemi.intensity = 0.25;
-    keyLight.intensity = 0.9;
-    fillLight.intensity = 0.7;
+    renderer.toneMappingExposure = 1.12;
+    scene.environmentIntensity = 0.9;
+    hemi.intensity = 0.22;
+    keyLight.intensity = 0.85;
+    fillLight.intensity = 0.65;
     rimCyan.intensity = 42;
     rimRed.intensity = 38;
-    softboxMat.color.setHex(0x4be3ff);
-    ledRingMat.color.setHex(0xff2a3c);
-    scene.background.setHex(0x070511);
+    softboxMat.color.setRGB(0.45, 1.45, 1.85);
+    ledRingMat.color.setRGB(1.85, 0.18, 0.38);
+    scene.background.setHex(0x060410);
   }
+  updateLightsVisuals();
 }
 
 function loadCarIntoGarage(carId, resetVisuals = true) {
@@ -734,7 +1041,6 @@ function loadCarIntoGarage(carId, resetVisuals = true) {
   state.carId = carData.id;
   state.selectedBrand = carData.brand;
 
-  // Exit cockpit smoothly if switching cars from inside
   if (state.cameraMode === 'cockpit') {
     setCameraMode('orbit', true);
   }
@@ -745,7 +1051,6 @@ function loadCarIntoGarage(carId, resetVisuals = true) {
     activeCar = null;
   }
 
-  // Stop engine when swapping car
   if (state.engineOn) {
     state.engineOn = false;
     sound.stopEngineSynth();
@@ -759,6 +1064,20 @@ function loadCarIntoGarage(carId, resetVisuals = true) {
   activeCar = buildCar(carData, maxAniso);
   activeCar.root.position.y = 0.06;
   turntableGroup.add(activeCar.root);
+
+  // Size floor contact shadow & local floor light pools to exact vehicle footprint
+  if (contactShadowMesh) {
+    contactShadowMesh.scale.set(carData.width * 1.24, carData.length * 1.12, 1);
+  }
+  if (floorHeadlightPool) {
+    floorHeadlightPool.position.z = carData.length * 0.5 + 1.95;
+  }
+  if (floorTaillightPool) {
+    floorTaillightPool.position.z = -(carData.length * 0.5 + 1.1);
+  }
+  if (floorUnderglowPool) {
+    floorUnderglowPool.scale.set(carData.width * 1.65, carData.length * 1.22, 1);
+  }
 
   if (resetVisuals) {
     state.paintColor = carData.defaultColor;
@@ -775,7 +1094,6 @@ function loadCarIntoGarage(carId, resetVisuals = true) {
     state.steerDeg = 0;
   }
 
-  // Apply current customizations
   activeCar.materials.bodyPaintMat.color.set(state.paintColor);
   activeCar.setPaintFinish(state.paintFinish);
   activeCar.materials.caliperMat.color.set(state.caliperColor);
@@ -808,7 +1126,6 @@ function syncAllUIWithState(carData) {
   document.getElementById('camber-value').textContent = `${state.camberDeg.toFixed(1)}°`;
   document.getElementById('steer-slider').value = state.steerDeg;
 
-  // Active chips & buttons
   document.querySelectorAll('#paint-finish-group .seg-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.finish === state.paintFinish);
   });
@@ -861,21 +1178,34 @@ function updateLightsVisuals() {
   const { drlMat, reverseLightMat } = activeCar.materials;
   const { headlightBeams } = activeCar.lights;
 
-  const beamIntensity = state.headlights === 2 ? 12 : state.headlights === 1 ? 5.5 : 0;
+  const beamIntensity = state.headlights === 2 ? 14 : state.headlights === 1 ? 6 : 0;
   const beamAngle = state.headlights === 2 ? Math.PI * 0.28 : Math.PI * 0.22;
-  drlMat.emissiveIntensity = state.headlights === 2 ? 4.2 : state.headlights === 1 ? 3.0 : 1.9;
+  drlMat.emissiveIntensity = state.headlights === 2 ? 3.8 : state.headlights === 1 ? 3.0 : 1.8;
 
   for (const spot of headlightBeams) {
     spot.intensity = beamIntensity;
     spot.angle = beamAngle;
   }
 
-  reverseLightMat.emissiveIntensity = state.engineOn && state.gear === 'R' ? 3.5 : 0;
+  if (floorHeadlightPool) {
+    const nightBoost = state.studioMode === 'studio' ? 0.48 : 0.95;
+    floorHeadlightPool.material.opacity = state.headlights === 0 ? 0.12 : (state.headlights === 2 ? 0.92 : 0.62) * nightBoost;
+  }
+
+  if (floorTaillightPool) {
+    const nightBoost = state.studioMode === 'studio' ? 0.45 : 0.9;
+    floorTaillightPool.material.opacity = (state.brakePressed ? 0.95 : state.headlights > 0 ? 0.55 : 0.22) * nightBoost;
+  }
+
+  reverseLightMat.emissiveIntensity = state.engineOn && state.gear === 'R' ? 3.4 : 0;
 }
 
 function updateUnderglowVisual() {
   if (!activeCar) return;
-  activeCar.materials.underglowMat.opacity = state.underglow ? 0.55 : 0.0;
+  activeCar.materials.underglowMat.opacity = state.underglow ? 0.72 : 0.0;
+  if (floorUnderglowPool) {
+    floorUnderglowPool.material.opacity = state.underglow ? 0.85 : 0.0;
+  }
 }
 
 function setCameraMode(mode, instant = false) {
@@ -917,7 +1247,6 @@ function setCameraMode(mode, instant = false) {
       return;
     }
 
-    // 1. Open driver door -> 2. Glide into seat -> 3. Close driver door!
     state.inTransition = true;
     toggleDoor('left', true);
 
@@ -934,7 +1263,6 @@ function setCameraMode(mode, instant = false) {
     return;
   }
 
-  // Exiting cockpit? Open door -> step out -> close door!
   if (prevMode === 'cockpit' && !instant) {
     state.inTransition = true;
     toggleDoor('left', true);
@@ -1049,9 +1377,6 @@ function toggleEngine() {
 
 function setGear(gear) {
   state.gear = gear;
-  if (gear !== 'P' && state.handbrake) {
-    // Allow user to release handbrake or keep it engaged intentionally
-  }
   updateLightsVisuals();
   if (activeCar) syncAllUIWithState(activeCar.car);
 }
@@ -1264,12 +1589,10 @@ function renderCatalog() {
 }
 
 function bindUIEvents() {
-  // First user gesture unlocks Web Audio safely
   const unlockOnce = () => sound.unlock();
   window.addEventListener('pointerdown', unlockOnce, { passive: true });
   window.addEventListener('keydown', unlockOnce, { passive: true });
 
-  // Dock collapse & tabs
   document.getElementById('btn-toggle-left-dock').addEventListener('click', () => {
     document.getElementById('left-dock').classList.toggle('collapsed');
   });
@@ -1285,7 +1608,6 @@ function bindUIEvents() {
     });
   });
 
-  // Camera switcher
   document.getElementById('btn-cam-orbit').addEventListener('click', () => setCameraMode('orbit'));
   document.getElementById('btn-cam-hood').addEventListener('click', () => {
     if (!state.hoodOpen) toggleHood(true);
@@ -1298,7 +1620,6 @@ function bindUIEvents() {
   });
   document.getElementById('btn-exit-car').addEventListener('click', () => setCameraMode('orbit'));
 
-  // Cockpit subviews
   document.getElementById('btn-cockpit-driver').addEventListener('click', () => {
     state.cockpitSubView = 'driver';
     state.cockpitLookYaw = 0;
@@ -1314,7 +1635,6 @@ function bindUIEvents() {
     updateCockpitViewButtons();
   });
 
-  // Utilities
   document.getElementById('btn-auto-rotate').addEventListener('click', (e) => {
     if (state.cameraMode === 'cockpit') return;
     state.autoRotate = !state.autoRotate;
@@ -1326,6 +1646,13 @@ function bindUIEvents() {
     const next = order[(order.indexOf(state.studioMode) + 1) % order.length];
     applyStudioLightingMode(next);
   });
+
+  const gfxBtn = document.getElementById('btn-graphics-mode');
+  if (gfxBtn) {
+    gfxBtn.addEventListener('click', () => {
+      applyGraphicsMode(state.graphicsMode === 'ultra' ? 'balanced' : 'ultra');
+    });
+  }
 
   document.getElementById('btn-sound-toggle').addEventListener('click', (e) => {
     sound.unlock();
@@ -1357,7 +1684,6 @@ function bindUIEvents() {
     document.getElementById('rotate-overlay').classList.add('hidden');
   });
 
-  // Paint & finish
   document.querySelectorAll('#paint-finish-group .seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.paintFinish = btn.dataset.finish;
@@ -1375,7 +1701,6 @@ function bindUIEvents() {
     }
   });
 
-  // Rim finish & suspension
   document.querySelectorAll('#rim-finish-group .seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.rimFinish = btn.dataset.rim;
@@ -1416,7 +1741,6 @@ function bindUIEvents() {
     document.getElementById('camber-value').textContent = `${state.camberDeg.toFixed(1)}°`;
   });
 
-  // Aero & doors
   document.querySelectorAll('#spoiler-style-grid .seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.spoiler = btn.dataset.spoiler;
@@ -1433,7 +1757,6 @@ function bindUIEvents() {
   document.getElementById('btn-windows').addEventListener('click', () => triggerInteractiveAction('toggle-windows'));
   document.getElementById('btn-wipers').addEventListener('click', () => triggerInteractiveAction('toggle-wipers'));
 
-  // Lighting & horn
   document.getElementById('btn-lights-off').addEventListener('click', () => {
     state.headlights = 0;
     updateLightsVisuals();
@@ -1476,7 +1799,6 @@ function bindUIEvents() {
   hornBtn.addEventListener('pointerup', () => sound.stopHorn());
   hornBtn.addEventListener('pointerleave', () => sound.stopHorn());
 
-  // Engine, Gears, Steering, Pedals
   document.getElementById('btn-engine-start').addEventListener('click', toggleEngine);
   document.querySelectorAll('.gear-btn').forEach((btn) => {
     btn.addEventListener('click', () => setGear(btn.dataset.gear));
@@ -1500,10 +1822,12 @@ function bindUIEvents() {
       sound.unlock();
       state[key] = true;
       el.classList.add('pressed');
+      if (key === 'brakePressed') updateLightsVisuals();
     };
     const up = () => {
       state[key] = false;
       el.classList.remove('pressed');
+      if (key === 'brakePressed') updateLightsVisuals();
     };
     el.addEventListener('pointerdown', down);
     window.addEventListener('pointerup', up);
@@ -1512,7 +1836,6 @@ function bindUIEvents() {
   bindHoldPedal(gasBtn, 'gasPressed');
   bindHoldPedal(brakeBtn, 'brakePressed');
 
-  // Keyboard shortcuts
   window.addEventListener('keydown', (e) => {
     if (e.target.tagName === 'INPUT') return;
     if (e.code === 'KeyW' || e.code === 'ArrowUp') {
@@ -1521,6 +1844,7 @@ function bindUIEvents() {
     } else if (e.code === 'KeyS' || e.code === 'ArrowDown') {
       state.brakePressed = true;
       brakeBtn.classList.add('pressed');
+      updateLightsVisuals();
     } else if (e.code === 'KeyA' || e.code === 'ArrowLeft') {
       state.steerDeg = Math.min(35, state.steerDeg + 5);
       document.getElementById('steer-slider').value = state.steerDeg;
@@ -1541,12 +1865,12 @@ function bindUIEvents() {
     } else if (e.code === 'KeyS' || e.code === 'ArrowDown') {
       state.brakePressed = false;
       brakeBtn.classList.remove('pressed');
+      updateLightsVisuals();
     } else if (e.code === 'KeyH') {
       sound.stopHorn();
     }
   });
 
-  // Catalog Modal
   document.getElementById('btn-open-catalog').addEventListener('click', () => {
     renderCatalog();
     document.getElementById('catalog-modal').classList.remove('hidden');
@@ -1572,7 +1896,6 @@ function bindUIEvents() {
     document.getElementById('catalog-modal').classList.add('hidden');
   });
 
-  // Canvas Raycasting & Cockpit Free Look
   const canvas = document.getElementById('garage-canvas');
   const tooltip = document.getElementById('raycast-tooltip');
 
@@ -1626,13 +1949,19 @@ function bindUIEvents() {
     }
   });
 
-  // Resize & Portrait Check
   const handleResize = () => {
     const w = window.innerWidth;
     const h = window.innerHeight;
+    const pr = getEffectivePixelRatio();
+
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
+    renderer.setPixelRatio(pr);
     renderer.setSize(w, h);
+    if (composer) {
+      composer.setPixelRatio(pr);
+      composer.setSize(w, h);
+    }
 
     const isPortraitMobile = h > w && w <= 900;
     const dismissed = sessionStorage.getItem('apexRotateDismissed') === '1';
@@ -1649,7 +1978,6 @@ function updateSimulation(dt, elapsed) {
   const idleRpm = isEv ? 0 : 850;
   const redline = carData.redline;
 
-  // Engine RPM & Speed Simulation
   if (state.engineOn) {
     let targetRpm = idleRpm;
     if (state.gasPressed) {
@@ -1665,12 +1993,10 @@ function updateSimulation(dt, elapsed) {
     const rpmRate = state.gasPressed ? 7.2 : 3.4;
     state.rpm += (targetRpm - state.rpm) * Math.min(1, dt * rpmRate);
 
-    // Subtle redline bounce + exhaust backfire flames
     if (state.gasPressed && state.rpm > redline * 0.89 && !isEv) {
       state.rpm -= Math.sin(elapsed * 42) * 180;
     }
 
-    // Backfire pop on throttle lift from high RPM
     if (!state.gasPressed && prevRpm > redline * 0.72 && state.rpm < prevRpm - 120 && !isEv) {
       if (state.flameTimer <= 0 && Math.random() < 0.35) {
         state.flameTimer = 0.22;
@@ -1680,7 +2006,6 @@ function updateSimulation(dt, elapsed) {
     }
     prevRpm = state.rpm;
 
-    // Speed on dyno/turntable in D or R
     if ((state.gear === 'D' || state.gear === 'R') && !state.handbrake) {
       if (state.gasPressed) {
         const accelRate = (carData.hp / 350) * 58;
@@ -1696,7 +2021,7 @@ function updateSimulation(dt, elapsed) {
     }
 
     state.boostBar = carData.turbo
-      ? Math.max(-0.4, Math.min(1.9, ((state.rpm / redline) * (state.gasPressed ? 2.1 : 0.4)) - 0.35))
+      ? Math.max(-0.4, Math.min(1.9, (state.rpm / redline) * (state.gasPressed ? 2.1 : 0.4) - 0.35))
       : 0;
 
     sound.updateEngineSynth(state.rpm, redline, state.gasPressed ? 1 : 0, state.speed);
@@ -1706,7 +2031,6 @@ function updateSimulation(dt, elapsed) {
     state.boostBar = 0;
   }
 
-  // Update Exhaust Flames
   if (state.flameTimer > 0) state.flameTimer -= dt;
   const activeFlame = state.engineOn && !isEv && (state.flameTimer > 0 || (state.gasPressed && state.rpm > redline * 0.88));
   for (const flame of activeCar.exhaustFlames) {
@@ -1718,7 +2042,6 @@ function updateSimulation(dt, elapsed) {
     }
   }
 
-  // Update HUD Telemetry
   document.getElementById('tele-rpm-num').textContent = Math.round(state.rpm);
   document.getElementById('tele-speed-num').textContent = Math.round(state.speed);
   document.getElementById('tele-boost-num').textContent = `BOOST ${state.boostBar.toFixed(1)} BAR`;
@@ -1727,7 +2050,6 @@ function updateSimulation(dt, elapsed) {
   rpmFill.style.width = `${rpmPct}%`;
   rpmFill.classList.toggle('redline', rpmPct > 86);
 
-  // Update 3D Pivots smoothly
   const p = activeCar.pivots;
   const smooth = Math.min(1, dt * 8.5);
 
@@ -1743,12 +2065,10 @@ function updateSimulation(dt, elapsed) {
   p.doorLeft.winMesh.position.y = p.doorLeft.baseWinY - animState.windowDrop * p.doorLeft.winDropDist;
   p.doorRight.winMesh.position.y = p.doorRight.baseWinY - animState.windowDrop * p.doorRight.winDropDist;
 
-  // Air Suspension Height
   const targetSuspY = state.suspensionMm * 0.001;
   animState.suspensionY += (targetSuspY - animState.suspensionY) * smooth;
   p.bodyChassisGroup.position.y = animState.suspensionY;
 
-  // Steering & Camber & Wheel Spin
   const targetSteerRad = THREE.MathUtils.degToRad(state.steerDeg);
   animState.steerRad += (targetSteerRad - animState.steerRad) * smooth;
   p.steeringWheelPivot.rotation.z = -animState.steerRad * 5.2;
@@ -1765,7 +2085,6 @@ function updateSimulation(dt, elapsed) {
     w.spinGroup.rotation.x = animState.wheelSpinX;
   }
 
-  // Wipers
   if (state.wipersOn) {
     wiperPhase += dt * 4.2;
     const sweep = (Math.sin(wiperPhase) * 0.5 + 0.5) * 1.18;
@@ -1778,7 +2097,6 @@ function updateSimulation(dt, elapsed) {
     }
   }
 
-  // 3D Cockpit Shifter, Handbrake, Pedals
   const gearTiltMap = { P: -0.26, R: -0.09, N: 0.08, D: 0.25 };
   animState.shifterTilt += ((gearTiltMap[state.gear] || 0) - animState.shifterTilt) * smooth;
   p.shifterPivot.rotation.x = animState.shifterTilt;
@@ -1791,7 +2109,6 @@ function updateSimulation(dt, elapsed) {
   p.brakePedalPivot.rotation.x = animState.brakePedal;
   p.gasPedalPivot.rotation.x = animState.gasPedal;
 
-  // 3D Analog Speedometer & Tachometer Needles (clockwise from +0.75*PI to -0.75*PI in Z)
   const gInfo = activeCar.gauges;
   const speedFrac = Math.min(1, state.speed / gInfo.speedoMax);
   const rpmFrac = Math.min(1, (state.rpm / 1000) / gInfo.tachoMaxK);
@@ -1800,8 +2117,7 @@ function updateSimulation(dt, elapsed) {
   p.speedoNeedlePivot.rotation.z = startZ + speedFrac * sweepZ;
   p.tachoNeedlePivot.rotation.z = startZ + rpmFrac * sweepZ;
 
-  // Brake Lights, Turn Signals, Start Button Glow
-  activeCar.materials.tailEmissiveMat.emissiveIntensity = state.brakePressed ? 4.4 : state.headlights > 0 ? 1.6 : 0.7;
+  activeCar.materials.tailEmissiveMat.emissiveIntensity = state.brakePressed ? 4.4 : state.headlights > 0 ? 1.85 : 0.7;
   activeCar.materials.engineButtonMat.emissive.setHex(state.engineOn ? 0x1ee880 : 0xff1e30);
   activeCar.materials.engineButtonMat.color.setHex(state.engineOn ? 0x149954 : 0xcc1122);
 
@@ -1815,7 +2131,6 @@ function updateSimulation(dt, elapsed) {
   activeCar.materials.turnLeftMat.emissiveIntensity = (state.signalLeft || state.hazard) && blinkOn ? 3.8 : 0;
   activeCar.materials.turnRightMat.emissiveIntensity = (state.signalRight || state.hazard) && blinkOn ? 3.8 : 0;
 
-  // Update Infotainment 3D Canvas Texture
   activeCar.infotainment.update({
     carName: `${carData.brand} ${carData.model}`,
     engineOn: state.engineOn,
@@ -1828,12 +2143,10 @@ function updateSimulation(dt, elapsed) {
     suspensionMm: state.suspensionMm
   });
 
-  // Turntable 360 rotation
   if (state.autoRotate && state.cameraMode !== 'cockpit') {
     turntableGroup.rotation.y += dt * 0.25;
   }
 
-  // Camera Transitions & Cockpit Look
   if (camLerp.active) {
     const k = Math.min(1, dt * 6.0);
     camera.position.lerp(camLerp.targetPos, k);
@@ -1881,22 +2194,24 @@ function updateSimulation(dt, elapsed) {
 
 async function bootstrap() {
   try {
-    setLoadingProgress(18, 'Инициализация WebGL2 и PBR-студии...');
+    setLoadingProgress(16, 'Инициализация WebGL2 и контрастной студии...');
+    injectGraphicsModeButton();
     initThree();
 
-    setLoadingProgress(45, 'Генерация 1024×1024 PBR-текстур...');
+    setLoadingProgress(45, 'Генерация PBR-текстур (1024×1024)...');
     getSharedPBRTextures(Math.min(8, renderer.capabilities.getMaxAnisotropy()));
 
-    setLoadingProgress(72, 'Построение UI-каталога (300 автомобилей)...');
+    setLoadingProgress(72, 'Настройка тюнинга и каталога (300 авто)...');
     buildSwatchesAndOptions();
     bindUIEvents();
+    applyGraphicsMode('ultra');
 
-    setLoadingProgress(90, 'Сборка первого автомобиля в гараже...');
+    setLoadingProgress(90, 'Сборка автомобиля и калибровка бликов...');
     loadCarIntoGarage('bmw-m3-e46', true);
     setCameraMode('orbit', true);
 
     setLoadingProgress(100, 'Готово к запуску!');
-    setTimeout(hideLoadingScreen, 260);
+    setTimeout(hideLoadingScreen, 240);
 
     const clock = new THREE.Clock();
     function animate() {
@@ -1904,7 +2219,12 @@ async function bootstrap() {
       const dt = Math.min(clock.getDelta(), 0.05);
       const elapsed = clock.elapsedTime;
       updateSimulation(dt, elapsed);
-      renderer.render(scene, camera);
+
+      if (state.graphicsMode === 'ultra' && composer) {
+        composer.render();
+      } else {
+        renderer.render(scene, camera);
+      }
     }
     animate();
   } catch (err) {
